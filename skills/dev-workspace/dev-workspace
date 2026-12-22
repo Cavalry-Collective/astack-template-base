@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# The agent's only write path to GitHub. Enforces branch naming, refuses the
+# default branch, and opens draft pull requests unless the role sets
+# DEV_WORKSPACE_PR=ready. Credentials come from
+# GH_PAT and are passed per command; nothing is written into .git/config.
+set -euo pipefail
+
+. /opt/data/scripts/env-fallback.sh 2>/dev/null || true
+if command -v hermes_env_fallback >/dev/null 2>&1; then
+  hermes_env_fallback GH_PAT GITHUB_ORG AGENT_GIT_NAME AGENT_GIT_EMAIL DEV_WORKSPACE_PR
+fi
+
+ROOT=/opt/data/work/dev
+ORG="${GITHUB_ORG:?GITHUB_ORG not set}"
+die() { echo "dev-workspace: $*" >&2; exit 1; }
+[[ -n "${GH_PAT:-}" ]] || die "GH_PAT not set"
+
+auth_cfg() {
+  printf 'http.https://github.com/.extraheader=Authorization: Basic %s' \
+    "$(printf 'x-access-token:%s' "$GH_PAT" | base64 | tr -d '\n')"
+}
+
+in_root() {
+  local p; p="$(cd "$1" 2>/dev/null && pwd -P)" || die "no such working copy: $1"
+  [[ "$p" == "$ROOT"/* ]] || die "$1 is not under $ROOT"
+  [[ -d "$p/.git" ]] || die "$1 is not a git working copy"
+  echo "$p"
+}
+
+default_branch() { git -C "$1" symbolic-ref --short refs/remotes/origin/HEAD | sed 's#^origin/##'; }
+
+cmd_new() {
+  local repo="${1:?usage: new <repo> <slug>}" slug="${2:?usage: new <repo> <slug>}"
+  [[ "$repo" =~ ^[A-Za-z0-9._-]+$ && "$repo" != .* ]] || die "bad repo name '$repo'"
+  [[ "$slug" =~ ^[a-z0-9]+(-[a-z0-9]+){0,7}$ ]] || die "slug must be kebab-case, up to 8 words"
+  local dest="$ROOT/$repo-$slug"
+  [[ ! -e "$dest" ]] || die "$dest already exists; reuse it or clean it"
+  mkdir -p "$ROOT"
+  # Full clone: the auth header is not stored, so a partial clone could not fetch
+  # missing objects later (git log -p, blame, rebase) from a private repo.
+  git -c "$(auth_cfg)" clone --quiet "https://github.com/$ORG/$repo.git" "$dest" \
+    || die "clone failed for $ORG/$repo (does GH_PAT cover it?)"
+  git -C "$dest" checkout --quiet -b "feature/$slug"
+  git -C "$dest" config user.name "${AGENT_GIT_NAME:-agent}"
+  git -C "$dest" config user.email "${AGENT_GIT_EMAIL:-agent@users.noreply.github.com}"
+  echo "$dest"
+}
+
+cmd_status() {
+  local p; p="$(in_root "${1:?usage: status <path>}")"
+  local base; base="$(default_branch "$p")"
+  echo "branch: $(git -C "$p" branch --show-current)  base: $base"
+  git -C "$p" status --short
+  git -C "$p" log --oneline "origin/$base..HEAD" || true
+}
+
+cmd_push() {
+  local p; p="$(in_root "${1:?usage: push <path>}")"
+  local br base; br="$(git -C "$p" branch --show-current)"; base="$(default_branch "$p")"
+  [[ "$br" == feature/* ]] || die "branch '$br' is not a feature/ branch; refusing to push"
+  [[ "$br" != "$base" ]] || die "refusing to push the default branch"
+  git -C "$p" -c "$(auth_cfg)" push --quiet -u origin "HEAD:refs/heads/$br"
+  echo "pushed $br"
+}
+
+cmd_pr() {
+  local p; p="$(in_root "${1:?usage: pr <path> <title> <body-file>}")"
+  local title="${2:?title required}" body="${3:?body file required}"
+  [[ -r "$body" ]] || die "cannot read body file $body"
+  local br base repo; br="$(git -C "$p" branch --show-current)"; base="$(default_branch "$p")"
+  [[ "$br" == feature/* ]] || die "branch '$br' is not a feature/ branch"
+  repo="$(basename "$(git -C "$p" remote get-url origin)" .git)"
+  # Draft unless the role opts in to ready pull requests.
+  local draft=(--draft); [[ "${DEV_WORKSPACE_PR:-draft}" == ready ]] && draft=()
+  # gh reads GH_TOKEN; it is set for this one process only.
+  GH_TOKEN="$GH_PAT" gh pr create --repo "$ORG/$repo" ${draft[@]+"${draft[@]}"} \
+    --base "$base" --head "$br" --title "$title" --body-file "$body"
+}
+
+cmd_list() { ls -1d "$ROOT"/*/ 2>/dev/null || echo "(no working copies)"; }
+
+cmd_clean() {
+  local p; p="$(in_root "${1:?usage: clean <path>}")"
+  rm -rf -- "$p"; echo "removed $p"
+}
+
+case "${1:-}" in
+  new) shift; cmd_new "$@" ;;
+  status) shift; cmd_status "$@" ;;
+  push) shift; cmd_push "$@" ;;
+  pr) shift; cmd_pr "$@" ;;
+  list) cmd_list ;;
+  clean) shift; cmd_clean "$@" ;;
+  *) die "usage: dev-workspace {new <repo> <slug>|status <path>|push <path>|pr <path> <title> <body-file>|list|clean <path>}" ;;
+esac

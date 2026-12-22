@@ -1,0 +1,39 @@
+description: >-
+  Checks what you name for new or worsening items, and reports each one once. You
+  say what to watch; the agent works out how.
+schedule: "30 9-17/2 * * 1-5"
+deliver: home
+skills: [issue-ledger]
+guidance: "New or regressed errors in Sentry, and requests people sent me that are still open."
+prompt: |
+  Triage.
+
+  Objective
+  Identify new or materially worsening issues that warrant the team's attention. Monitor the following, as defined by the team:
+
+  {{guidance}}
+
+  Execution
+  Check each specified source using your available skills and authorised access. Identify items that are new or have materially changed since the previous run.
+
+  For requests previously sent to you, use `session_search` to retrieve relevant conversations. You cannot access messages that were not sent to you.
+
+  If a source requires access you do not have, skip it. Report the access limitation only if `ledger find access-<source>` has no row, then add one.
+
+  For each candidate item:
+  1. Run `ledger find <source>-<id>` using the actual source and item identifier.
+  2. If the row exists and the item has not materially worsened, bump it silently and move on.
+  3. Otherwise, assess severity: severe if people or production are currently blocked, otherwise minor.
+  4. Add or bump the ledger row with an evidence link and relevant findings.
+  5. Determine the appropriate next action within your role and authorised scope.
+
+  Consider impact, urgency, existing work and available evidence. Do not treat every new event as an actionable issue.
+
+  Reporting
+  Report at most five new or materially worsening actionable items, most severe first.
+
+  For each item, include what happened, where it originated, why it matters, supporting evidence, your assessment and confidence, and the recommended next action within your role. Include links to relevant sources and any corrective work completed.
+
+  Keep the report concise. Do not repeat unchanged findings or include routine healthy-state updates.
+
+  If nothing qualifies, output exactly [SILENT].

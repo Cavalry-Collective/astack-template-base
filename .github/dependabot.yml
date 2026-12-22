@@ -1,0 +1,30 @@
+version: 2
+
+# Actions are pinned by commit SHA, which never picks up an upstream fix on its
+# own. Dependabot moves the pin and rewrites the version comment beside it.
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # A compromised release is usually pulled within days, so wait before
+    # moving a pin onto it.
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: ci
+    # init, analyze and upload-sarif must run the same CodeQL version, so they
+    # move together in one PR.
+    groups:
+      codeql:
+        patterns: ["github/codeql-action*"]
+  # The Hermes base image is pinned by digest. Bump it deliberately: see
+  # "Upgrade Hermes deliberately" in CLAUDE.md.
+  - package-ecosystem: terraform
+    directories: [/deploy/aws-docker, /deploy/gcp-docker]
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: chore

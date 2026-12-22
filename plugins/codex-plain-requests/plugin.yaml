@@ -1,0 +1,5 @@
+name: codex-plain-requests
+version: "1.0.0"
+description: "Send Codex /responses request bodies as plain JSON. The Codex backend rejects some zstd-compressed bodies with a non-retryable HTTP 400 {\"detail\":\"Bad Request\"} (upstream NousResearch/hermes-agent#148898)."
+author: "astack-template-base"
+hooks: []

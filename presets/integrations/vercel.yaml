@@ -1,0 +1,15 @@
+title: Vercel
+description: Read projects, deployments and build logs, to tell whether a deploy failed and why.
+# How service-api calls it: the base URL ({FIELD} comes from the agent's env) and the credential.
+request:
+  base: https://api.vercel.com
+  auth: {bearer: VERCEL_TOKEN}
+  query: {teamId: "{VERCEL_TEAM_ID}"}         # dropped when the team id is empty
+docs: https://vercel.com/docs/rest-api
+secret: VERCEL_TOKEN
+secretHelp: Vercel → Account Settings → Tokens. Scope it to the team.
+fields:
+  - {env: VERCEL_TEAM_ID, label: Vercel team id, ph: team_abc123, hint: optional; Team Settings → General, optional: true}
+detect:
+  files: [vercel.json, .vercel/project.json]
+  packages: [vercel, "@vercel/*"]

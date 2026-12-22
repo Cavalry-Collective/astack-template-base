@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Create the versioned, encrypted, private S3 bucket that holds Terraform state.
+# Run once per account: ./bootstrap-state <bucket> <region> [profile]
+set -euo pipefail
+b="${1:?bucket}"; r="${2:?region}"; p=(); [[ -n "${3:-}" ]] && p=(--profile "$3")
+aws "${p[@]}" s3api create-bucket --bucket "$b" --region "$r" --create-bucket-configuration "LocationConstraint=$r"
+aws "${p[@]}" s3api put-bucket-versioning --bucket "$b" --versioning-configuration Status=Enabled
+aws "${p[@]}" s3api put-public-access-block --bucket "$b" --public-access-block-configuration \
+  BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+aws "${p[@]}" s3api put-bucket-encryption --bucket "$b" --server-side-encryption-configuration \
+  '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+echo "state bucket $b ready in $r"

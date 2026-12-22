@@ -1,0 +1,6 @@
+name: slack-approval-team
+version: "1.0.0"
+description: "Make Slack approval buttons work in channels shared between workspaces: match a click to its prompt when the click's team id differs from the team id the prompt was stored under."
+author: "astack-template-base"
+hooks:
+  - pre_gateway_dispatch

@@ -1,0 +1,14 @@
+title: PostHog
+description: Read events, insights and feature flags, to check how a change affected users.
+# How service-api calls it: the base URL ({FIELD} comes from the agent's env) and the credential.
+request:
+  base: "{POSTHOG_HOST}/api"
+  auth: {bearer: POSTHOG_API_KEY}
+docs: https://posthog.com/docs/api
+secret: POSTHOG_API_KEY
+secretHelp: PostHog → Settings → Personal API keys, with read scopes.
+fields:
+  - {env: POSTHOG_HOST, label: PostHog host, ph: https://eu.posthog.com}
+detect:
+  packages: [posthog-js, posthog-node, posthog]
+  env: [POSTHOG_KEY, NEXT_PUBLIC_POSTHOG_KEY, POSTHOG_API_KEY]

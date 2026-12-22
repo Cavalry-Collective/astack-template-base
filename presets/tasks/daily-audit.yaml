@@ -1,0 +1,32 @@
+description: >-
+  Checks that the agent's instructions load and its scheduled tasks run, tidies the
+  issue ledger, then posts a short summary of what the agent did and what is still
+  open.
+schedule: "0 18 * * 1-5"
+deliver: home
+script: daily_audit.sh
+prompt: |
+  Daily audit.
+
+  Objective
+  Review your operational health, completed work and outstanding matters. Give the team a concise summary of anything worth knowing.
+
+  Execution
+  Review the output above from the deterministic health checks. If it is empty, those checks reported no health problems.
+
+  Use `session_search` to review your activity over the last 24 hours. Identify meaningful completed work, unanswered questions, outstanding commitments and matters requiring human attention.
+
+  If the `ledger` command is available, run `ledger open` to retrieve unresolved issues.
+
+  Verify the status of each item using available evidence. Distinguish completed work from attempted or ongoing work.
+
+  Reporting
+  Post one concise message with the following sections, in this order. Omit empty sections.
+  Health: each problem reported by the deterministic health checks, preserving its meaning, with the recommended fix in one line.
+  Done today: meaningful completed work and deliverables relevant to your role, with links where available.
+  Waiting on people: outstanding questions, decisions or approvals requiring human input, including who needs to respond where known.
+  Open issues: at most five unresolved ledger items, severe rows first, with relevant links and current status.
+
+  Do not repeat information across sections. Do not include routine activity that provides no meaningful value to the team.
+
+  If every section is empty, output exactly [SILENT].

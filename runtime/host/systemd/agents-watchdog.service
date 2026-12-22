@@ -1,0 +1,7 @@
+[Unit]
+Description=Restart agents stuck in a Slack reconnect loop
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/watchdog

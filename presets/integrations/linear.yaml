@@ -1,0 +1,13 @@
+title: Linear
+description: Read issues, projects and cycles. Create or update an issue when someone asks, if set to Read + write.
+# How service-api calls it: the base URL ({FIELD} comes from the agent's env) and the credential.
+request:
+  base: https://api.linear.app/graphql
+  auth: {raw: LINEAR_API_KEY}
+  graphql: true                         # POST reads; a mutation needs Read + write
+docs: https://linear.app/developers/graphql
+secret: LINEAR_API_KEY
+secretHelp: Linear → Settings → Security & access → Personal API keys.
+detect:
+  packages: ["@linear/sdk"]
+  env: [LINEAR_API_KEY]

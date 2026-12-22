@@ -1,0 +1,4 @@
+# Copy to backend.hcl (gitignored) and run: terraform init -backend-config=backend.hcl
+# Create a versioned bucket once: gcloud storage buckets create gs://<bucket> --location=<region> --uniform-bucket-level-access && gcloud storage buckets update gs://<bucket> --versioning
+bucket = "<project>-agents-tfstate"
+prefix = "agents"

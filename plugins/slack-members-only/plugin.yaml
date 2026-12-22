@@ -1,0 +1,6 @@
+name: slack-members-only
+version: "1.0.0"
+description: "Answer only full members of the Slack workspace the bot is installed in. Guests, people from other organisations in shared channels, deactivated accounts and anyone whose account cannot be checked are refused. The renderer turns this on when a Slack agent has no allowedUsers list."
+author: "astack-template-base"
+hooks:
+  - pre_gateway_dispatch

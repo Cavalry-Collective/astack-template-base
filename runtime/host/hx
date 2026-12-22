@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Run the Hermes CLI inside one agent's container, as the hermes user, so files it
+# writes (auth.json, cron state) stay hermes-owned. A root `docker exec` leaves
+# root-owned files that lock the gateway out.
+#
+#   sudo hx <agent> auth list openai-codex
+#   sudo hx <agent> auth add openai-codex --type oauth --no-browser --label you@example.com
+#   sudo hx <agent> cron list
+#   sudo hx <agent> cron run <job id>
+set -euo pipefail
+a="${1:?usage: hx <agent> <hermes args...>}"; shift
+tty=(); [[ -t 0 ]] && tty=(-it)
+exec docker exec "${tty[@]}" -u hermes "hermes-$a" /opt/hermes/.venv/bin/hermes "$@"

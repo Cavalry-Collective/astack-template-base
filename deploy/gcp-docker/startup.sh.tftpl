@@ -1,0 +1,9 @@
+#!/bin/bash
+# Runs on every boot. install.sh is idempotent; the first run sets the host up.
+set -euo pipefail
+install -d -m 0755 /etc/agents
+echo '${fetch_secret}' | base64 -d >/usr/local/bin/fetch-secret && chmod 0755 /usr/local/bin/fetch-secret
+echo '${install_sh}' | base64 -d >/root/agents-install.sh && chmod 0700 /root/agents-install.sh
+printf 'SECRETS_BACKEND=gcp-secret-manager\nGCP_PROJECT=${project}\n' >/etc/agents/host.env
+env REPO_URL='${repo_url}' REPO_BRANCH='${repo_branch}' SECRETS_BACKEND=gcp-secret-manager \
+  GCP_PROJECT='${project}' DEPLOY_KEY_ID='${deploy_key_id}' SWAP_SIZE=2G /root/agents-install.sh

@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Call a connected service's API. The agent's only way to reach Linear, Jira, Notion and the rest.
+
+Usage: service-api <service> <METHOD> <path> [curl options]
+  service-api linear POST "" --data '{"query": "{ viewer { name } }"}'
+  service-api jira GET "/search?jql=project=ACME"
+
+It reads the service's base URL and access from services.json beside it (render.py writes it),
+and the credential from the environment or the agent's .env, the same way env-fallback.sh does.
+The credential goes to curl in a temporary config file, never on the command line, so it is not
+in the process list or the agent's transcript. A service set to read only accepts GET only; a
+GraphQL service also accepts a POST that is not a mutation.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from base64 import b64encode
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CONFIG = Path(os.environ.get("SERVICE_API_CONFIG", HERE / "services.json"))
+ENV_FILE = Path(os.environ.get("HERMES_ENV_FILE", "/opt/data/.env"))
+
+
+def die(msg, code=2):
+    print(f"service-api: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def secret(key):
+    if os.environ.get(key):
+        return os.environ[key]
+    if ENV_FILE.is_file():
+        for line in ENV_FILE.read_text().splitlines():
+            line = line.strip().removeprefix("export ")
+            if line.startswith(f"{key}="):
+                return line.split("=", 1)[1].strip().strip("'\"")
+    die(f"{key} is not set; ask a person to add it to the agent's secrets")
+
+
+def body_of(args):
+    for i, a in enumerate(args):
+        if a in ("-d", "--data", "--data-raw", "--data-binary") and i + 1 < len(args):
+            v = args[i + 1]
+            return Path(v[1:]).read_text() if v.startswith("@") and Path(v[1:]).is_file() else v
+    return ""
+
+
+def main():
+    if len(sys.argv) < 4:
+        die("usage: service-api <service> <METHOD> <path> [curl options]")
+    service, method, path, extra = sys.argv[1], sys.argv[2].upper(), sys.argv[3], sys.argv[4:]
+    services = json.loads(CONFIG.read_text()) if CONFIG.is_file() else {}
+    if service not in services:
+        die(f"{service!r} is not set up for this agent; it can call: {', '.join(sorted(services)) or 'nothing'}")
+    s = services[service]
+    if not s.get("write") and method != "GET":
+        is_read = s.get("graphql") and method == "POST" and not re.search(r"\bmutation\b", body_of(extra))
+        if not is_read:
+            die(f"{service} is read only for this agent; {method} is not allowed. Ask a person to change it.")
+    if any(a in ("-K", "--config", "-H", "--header", "-u", "--user") or a.startswith(("-H", "-u")) for a in extra):
+        die("set headers and credentials through services.json, not curl options")
+
+    auth = s.get("auth") or {}
+    headers = dict(s.get("headers") or {})
+    if "bearer" in auth:
+        headers["Authorization"] = f"Bearer {secret(auth['bearer'])}"
+    elif "raw" in auth:
+        headers["Authorization"] = secret(auth["raw"])
+    elif "basic" in auth:
+        user, key = auth["basic"]
+        headers["Authorization"] = "Basic " + b64encode(f"{user}:{secret(key)}".encode()).decode()
+
+    url = s["base"] + (path if not path or path.startswith(("/", "?")) else "/" + path)
+    if s.get("query"):
+        q = "&".join(f"{k}={v}" for k, v in s["query"].items())
+        url += ("&" if "?" in url else "?") + q
+    if body_of(extra) and "Content-Type" not in headers:
+        headers["Content-Type"] = "application/json"
+
+    with tempfile.NamedTemporaryFile("w", delete=False, prefix="service-api-") as cfg:
+        os.chmod(cfg.name, 0o600)
+        for k, v in headers.items():
+            value = f"{k}: {v}".replace("\\", "\\\\").replace('"', '\\"')
+            cfg.write(f'header = "{value}"\n')
+    try:
+        r = subprocess.run(["curl", "-sS", "--fail-with-body", "-X", method, "-K", cfg.name, *extra, url])
+    finally:
+        os.unlink(cfg.name)
+    sys.exit(r.returncode)
+
+
+if __name__ == "__main__":
+    main()

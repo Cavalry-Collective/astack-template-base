@@ -1,0 +1,13 @@
+title: GitHub
+description: Read repos, issues and pull requests in your organisation. Agents whose role allows it also push branches and open pull requests.
+# How service-api calls it: the base URL ({FIELD} comes from the agent's env) and the credential.
+request:
+  base: https://api.github.com
+  auth: {bearer: GH_PAT}
+  headers: {Accept: application/vnd.github+json}
+docs: https://docs.github.com/en/rest
+secret: GH_PAT
+changesThrough: dev-workspace           # an agent with this skill changes code only through it
+secretHelp: GitHub → Settings → Developer settings → Fine-grained tokens. Limit it to the organisation's repos.
+detect:
+  github: true

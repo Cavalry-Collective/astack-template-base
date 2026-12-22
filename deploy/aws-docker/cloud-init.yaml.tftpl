@@ -1,0 +1,19 @@
+#cloud-config
+# First-boot bootstrap. Writes the two host scripts the repo checkout cannot
+# provide yet, then runs install.sh, which clones the repo and starts the timers.
+write_files:
+  - path: /usr/local/bin/fetch-secret
+    permissions: "0755"
+    encoding: b64
+    content: ${fetch_secret}
+  - path: /root/agents-install.sh
+    permissions: "0700"
+    encoding: b64
+    content: ${install_sh}
+  - path: /etc/agents/host.env
+    permissions: "0644"
+    content: |
+      SECRETS_BACKEND=aws-ssm
+      AWS_REGION=${region}
+runcmd:
+  - [env, "REPO_URL=${repo_url}", "REPO_BRANCH=${repo_branch}", "SECRETS_BACKEND=aws-ssm", "AWS_REGION=${region}", "DEPLOY_KEY_ID=${deploy_key_id}", "SWAP_SIZE=2G", /root/agents-install.sh]

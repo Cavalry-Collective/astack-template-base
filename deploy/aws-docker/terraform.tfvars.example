@@ -1,0 +1,8 @@
+name           = "acme-agents"
+region         = "eu-central-1"
+aws_profile    = "acme"
+instance_type  = "t4g.small"
+use_spot       = true
+repo_url       = "ssh://git@ssh.github.com:443/acme/acme-agents.git"
+secrets_prefix = "/acme-agents"
+budget_email   = "ops@example.com"

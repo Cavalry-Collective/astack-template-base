@@ -1,0 +1,8 @@
+# Copy to backend.hcl (gitignored) and run:
+#   terraform init -backend-config=backend.hcl
+# Create the bucket once with ./bootstrap-state <bucket> <region>.
+bucket       = "<project>-agents-tfstate"
+key          = "agents/terraform.tfstate"
+region       = "eu-central-1"
+encrypt      = true
+use_lockfile = true

@@ -1,0 +1,40 @@
+name: Idea or feature request
+description: Something the agent template should do that it does not do yet.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: >
+        What you were trying to do, and where the template got in the way.
+        Lead with the problem rather than the solution.
+    validations:
+      required: true
+
+  - type: textarea
+    id: idea
+    attributes:
+      label: What you would like instead
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Which part of the template
+      options:
+        - apply.py (setup answers to files)
+        - A role or a task preset
+        - An integration
+        - Chat (Slack or Telegram)
+        - Host and deployment
+        - Something else
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you tried instead
+      description: Workarounds you already have, and why they fall short.

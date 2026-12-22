@@ -1,0 +1,9 @@
+project        = "acme-agents"
+name           = "acme-agents"
+region         = "asia-southeast1"
+zone           = "asia-southeast1-a"
+machine_type   = "e2-small"
+use_spot       = true
+repo_url       = "ssh://git@ssh.github.com:443/acme/acme-agents.git"
+secrets_prefix = "agents-"
+secret_names   = ["agents-dev-gh-pat", "agents-dev-slack-bot-token", "agents-dev-slack-app-token"]

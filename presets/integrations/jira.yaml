@@ -1,0 +1,15 @@
+title: Jira
+description: Read issues, boards and sprints. Create or comment on an issue when someone asks, if set to Read + write.
+# How service-api calls it: the base URL ({FIELD} comes from the agent's env) and the credential.
+request:
+  base: "{JIRA_BASE_URL}/rest/api/3"
+  auth: {basic: ["{JIRA_EMAIL}", JIRA_API_TOKEN]}
+docs: https://developer.atlassian.com/cloud/jira/platform/rest/v3/
+secret: JIRA_API_TOKEN
+secretHelp: id.atlassian.com → Security → API tokens, created by the account whose email you give here.
+fields:
+  - {env: JIRA_BASE_URL, label: Jira site, ph: https://acme.atlassian.net}
+  - {env: JIRA_EMAIL, label: Account email for the token, ph: agent@acme.com}
+detect:
+  packages: [jira, jira.js, jira-client]
+  env: [JIRA_API_TOKEN, JIRA_BASE_URL, JIRA_HOST]

@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Run a repo Python script with a YAML library available, whatever the machine has:
+#   1. python3 with PyYAML already installed
+#   2. uv, which fetches PyYAML into a throwaway environment
+#   3. the Hermes image, which ships ruamel.yaml
+# Usage: tools/py runtime/render.py --check
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+if python3 -c 'import yaml' 2>/dev/null; then
+  exec python3 "$@"
+elif command -v uv >/dev/null; then
+  exec uv run --quiet --no-project --with pyyaml python3 "$@"
+elif command -v docker >/dev/null; then
+  exec docker run --rm -i -v "$root:$root" -w "$PWD" --entrypoint /opt/hermes/.venv/bin/python \
+    nousresearch/hermes-agent:v0.22.5 "$@"
+fi
+echo "tools/py: need python3 with PyYAML, uv, or docker" >&2; exit 1

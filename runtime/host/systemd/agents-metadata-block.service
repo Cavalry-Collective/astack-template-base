@@ -1,0 +1,17 @@
+# Containers must never reach the cloud metadata server: on GCP its token can read every
+# agent's secrets. Docker restarts agents as soon as it starts, before the first sync, so
+# this rule goes in first. raw PREROUTING sees container traffic and Docker never rewrites
+# it; the host's own calls (fetch-secret) leave through OUTPUT and are not affected.
+[Unit]
+Description=Block containers from the cloud metadata server
+Before=docker.service
+DefaultDependencies=no
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'iptables -t raw -C PREROUTING -d 169.254.169.254/32 -j DROP 2>/dev/null || iptables -t raw -I PREROUTING -d 169.254.169.254/32 -j DROP'
+
+[Install]
+WantedBy=multi-user.target docker.service

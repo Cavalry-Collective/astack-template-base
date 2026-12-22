@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Restart an agent whose Slack connection is stuck in a reconnect loop.
+# Runs every 3 minutes from a systemd timer, over every managed agent.
+#
+# It reads the gateway's own log file, not `docker logs`: under s6 only WARNING
+# and ERROR reach stdout, so `docker logs` shows failures but never the recovery.
+#
+# Two failures count: 408 (Slack refused the handshake) and "Session is closed",
+# a zombie task from an old client that retries forever while the new session
+# works (slackapi/python-slack-sdk#1913). Only a restart ends it.
+set -euo pipefail
+LOG_FILE=/var/log/agents-watchdog.log
+FAILURE_THRESHOLD=5
+LOG_LINES=400            # each failure logs ~20 lines of traceback; 400 lines ~ 20 failures
+MIN_UPTIME_SECONDS=600   # never judge a gateway that just started
+FAILURE_RE="Failed to connect (error: \(408\|Session is closed\)"
+SUCCESS_RE="slack connected\|Socket Mode connected\|Connected to Slack"
+
+log() { echo "$(date -u +%FT%TZ) $*" >>"$LOG_FILE"; }
+exec 9>/run/agents-watchdog.lock
+flock -n 9 || exit 0
+
+for c in $(docker ps --filter label=agents.managed=1 --format '{{.Names}}'); do
+  a=${c#hermes-}
+  agent_log=${AGENTS_ROOT:-/opt/agents}/data/$a/logs/agent.log
+  [[ -r $agent_log ]] || continue
+  started=$(docker inspect -f '{{.State.StartedAt}}' "$c")
+  uptime=$(( $(date -u +%s) - $(date -u -d "$started" +%s) ))
+  (( uptime >= MIN_UPTIME_SECONDS )) || continue
+  recent=$(tail -n "$LOG_LINES" "$agent_log" 2>/dev/null || true)
+  # `|| true` matters under pipefail: "no match" is the normal case.
+  fails=$(echo "$recent" | grep -c "$FAILURE_RE" || true)
+  (( fails >= FAILURE_THRESHOLD )) || continue
+  last_fail=$(echo "$recent" | grep -n "$FAILURE_RE" | tail -1 | cut -d: -f1 || true)
+  last_ok=$(echo "$recent" | grep -n "$SUCCESS_RE" | tail -1 | cut -d: -f1 || true)
+  if [[ -z "$last_ok" || "$last_fail" -gt "$last_ok" ]]; then
+    log "$a: $fails Slack connect failures with no recovery; restarting"
+    docker restart "$c" >>"$LOG_FILE" 2>&1
+  fi
+done

@@ -1,0 +1,6 @@
+{
+  "folders": [{ "path": "." }],
+  "settings": {
+    "files.exclude": { "**/.rendered": true, "**/.e2e": true, "**/.terraform": true }
+  }
+}

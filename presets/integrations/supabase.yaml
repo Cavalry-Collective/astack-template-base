@@ -1,0 +1,14 @@
+title: Supabase
+description: Read project settings, logs and migration status through the Management API. Never reads table data.
+# How service-api calls it: the base URL ({FIELD} comes from the agent's env) and the credential.
+request:
+  base: https://api.supabase.com/v1
+  auth: {bearer: SUPABASE_ACCESS_TOKEN}
+docs: https://supabase.com/docs/reference/api
+secret: SUPABASE_ACCESS_TOKEN
+secretHelp: Supabase → Account → Access tokens (supabase.com/dashboard/account/tokens).
+notes: Use the Management API only. Never query table data or run SQL.
+detect:
+  files: [supabase/config.toml]
+  packages: ["@supabase/supabase-js", supabase]
+  env: [SUPABASE_URL, SUPABASE_ANON_KEY]

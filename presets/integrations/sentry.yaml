@@ -1,0 +1,16 @@
+title: Sentry
+description: Read errors, events and releases. Triage uses it to spot new and worsening errors.
+# How service-api calls it: the base URL ({FIELD} comes from the agent's env) and the credential.
+request:
+  base: https://sentry.io/api/0
+  auth: {bearer: SENTRY_AUTH_TOKEN}
+docs: https://docs.sentry.io/api/
+secret: SENTRY_AUTH_TOKEN
+skills: [sentry-query]                  # granted with the integration: issue lookups through sentry-api
+secretHelp: Sentry → Settings → Developer Settings → Organization Tokens, or a personal token with read scopes.
+fields:
+  - {env: SENTRY_ORG, label: Sentry organisation slug, ph: acme, hint: the name in your Sentry URL}
+detect:
+  packages: ["@sentry/*", sentry-sdk, sentry_sdk]
+  env: [SENTRY_DSN, SENTRY_AUTH_TOKEN]
+  files: [.sentryclirc, sentry.properties]

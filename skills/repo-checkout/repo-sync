@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Clone/refresh helper for the agent's code checkouts. One path, one command:
+# every checkout lives under /opt/data/work, never in a random cwd.
+#
+# Auth is handled internally (GH_PAT), like the sibling wrapper sentry-api,
+# so the skill doc never carries a
+# credential and the cron threat scanner has nothing to match on. The token is
+# passed per-invocation via http.extraheader and is NEVER written into
+# .git/config, so a checkout can't leak it.
+#
+# Usage:
+#   repo-sync get <repo> [<repo> ...]   # clone or fast-forward
+#   repo-sync list                      # what's checked out, size, last refresh
+#   repo-sync prune [<days>]            # drop checkouts not refreshed in N days (default 30)
+#   repo-sync path <repo>               # print the absolute path to a checkout
+#
+# <repo> is the bare name; the org comes from GITHUB_ORG (agent env).
+#   repo-sync get my-service
+#   cd "$(repo-sync path my-service)" && grep -rn "SomeClass" src/
+
+set -euo pipefail
+
+# Credentials: prefer the sandbox env, fall back to the agent's .env. A skill's
+# declared vars silently fail to reach the sandbox when the session's first
+# skill_view runs in a parallel tool batch -- see scripts/env-fallback.sh.
+. /opt/data/scripts/env-fallback.sh 2>/dev/null || true
+if command -v hermes_env_fallback >/dev/null 2>&1; then
+  hermes_env_fallback GH_PAT GITHUB_ORG
+fi
+
+ORG="${GITHUB_ORG:?GITHUB_ORG not set}"
+WORK=/opt/data/work            # container-side
+MAX_TOTAL_MB=2048              # soft cap — warn past this, don't auto-delete
+DEFAULT_PRUNE_DAYS=30
+
+command -v jq >/dev/null 2>&1 || export PATH="/opt/data/.local/bin:$PATH"
+
+die() { echo "repo-sync: $*" >&2; exit 1; }
+
+[[ -n "${GH_PAT:-}" ]] || die "GH_PAT not set, and not found in /opt/data/.env. Check the file still holds a GH_PAT= line."
+
+# Per-invocation auth header. Not persisted to .git/config — every git call below
+# re-supplies it, so the checkout on disk holds no credential.
+_auth_cfg() {
+  printf 'http.https://github.com/.extraheader=Authorization: Basic %s' \
+    "$(printf 'x-access-token:%s' "$GH_PAT" | base64 | tr -d '\n')"
+}
+
+_total_mb() { du -sm "$WORK" 2>/dev/null | cut -f1 || echo 0; }
+
+_check_disk() {
+  local mb; mb=$(_total_mb)
+  if (( mb > MAX_TOTAL_MB )); then
+    echo "repo-sync: WARNING ${WORK} is ${mb} MB (soft cap ${MAX_TOTAL_MB} MB) — run 'repo-sync prune'" >&2
+  fi
+}
+
+cmd_get() {
+  [[ $# -gt 0 ]] || die "usage: repo-sync get <repo> [<repo> ...]"
+  mkdir -p "$WORK"
+  for repo in "$@"; do
+    case "$repo" in
+      */*|.*|"") die "bad repo name '$repo' — pass the bare name, org is fixed to $ORG" ;;
+    esac
+    local dest="$WORK/$repo"
+    if [[ -d "$dest/.git" ]]; then
+      echo "repo-sync: refreshing $repo"
+      # Fast-forward only. A checkout is a read-only evidence copy — if it has
+      # diverged, something wrote to it and that should be looked at, not merged.
+      git -C "$dest" -c "$(_auth_cfg)" fetch --quiet --prune origin
+      git -C "$dest" merge --ff-only --quiet FETCH_HEAD \
+        || echo "repo-sync: $repo did not fast-forward (error above) — left as-is, inspect it" >&2
+    else
+      echo "repo-sync: cloning $repo"
+      # Full clone: the auth header is never stored, so a partial clone could not
+      # fetch missing objects later (blame, log -p) from a private repo.
+      git -c "$(_auth_cfg)" clone --quiet \
+        "https://github.com/$ORG/$repo.git" "$dest" \
+        || die "clone failed for $repo (does the token cover it?)"
+    fi
+    git -C "$dest" log -1 --format='  %h %ad %s' --date=short 2>/dev/null || true
+  done
+  _check_disk
+}
+
+cmd_list() {
+  [[ -d "$WORK" ]] || { echo "(no checkouts)"; return 0; }
+  printf '%-42s %8s  %s\n' REPO SIZE LAST_FETCH
+  for d in "$WORK"/*/; do
+    [[ -d "$d/.git" ]] || continue
+    local name size when ref
+    name=$(basename "$d")
+    size=$(du -sh "$d" 2>/dev/null | cut -f1)
+    ref="$d/.git/FETCH_HEAD"; [[ -f "$ref" ]] || ref="$d/.git/HEAD"
+    when=$(date -u -r "$ref" '+%Y-%m-%d' 2>/dev/null || echo '?')
+    printf '%-42s %8s  %s\n' "$name" "$size" "$when"
+  done
+  echo "total: $(_total_mb) MB (soft cap ${MAX_TOTAL_MB} MB)"
+}
+
+cmd_prune() {
+  local days="${1:-$DEFAULT_PRUNE_DAYS}"
+  [[ -d "$WORK" ]] || return 0
+  for d in "$WORK"/*/; do
+    [[ -d "$d/.git" ]] || continue
+    local ref="$d/.git/FETCH_HEAD"; [[ -f "$ref" ]] || ref="$d/.git/HEAD"
+    if [[ -n "$(find "$ref" -mtime "+$days" -print -quit 2>/dev/null)" ]]; then
+      echo "repo-sync: pruning $(basename "$d") (not refreshed in ${days}d)"
+      rm -rf "$d"
+    fi
+  done
+  cmd_list
+}
+
+cmd_path() {
+  local repo="${1:?usage: repo-sync path <repo>}"
+  local dest="$WORK/$repo"
+  [[ -d "$dest/.git" ]] || die "$repo is not checked out — run: repo-sync get $repo"
+  echo "$dest"
+}
+
+case "${1:-}" in
+  get)   shift; cmd_get "$@" ;;
+  list)  cmd_list ;;
+  prune) shift; cmd_prune "${1:-}" ;;
+  path)  shift; cmd_path "$@" ;;
+  *)     die "usage: repo-sync {get <repo>...|list|prune [days]|path <repo>}" ;;
+esac

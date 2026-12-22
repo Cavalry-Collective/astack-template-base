@@ -1,0 +1,13 @@
+title: Cloudflare
+description: Read Workers, deployments, DNS and analytics, to tell whether an edge deploy or route is broken.
+# How service-api calls it: the base URL ({FIELD} comes from the agent's env) and the credential.
+request:
+  base: https://api.cloudflare.com/client/v4
+  auth: {bearer: CLOUDFLARE_API_TOKEN}
+docs: https://developers.cloudflare.com/api/
+secret: CLOUDFLARE_API_TOKEN
+secretHelp: Cloudflare → My Profile → API Tokens → Create Token, with read permissions.
+detect:
+  files: [wrangler.toml, wrangler.jsonc, wrangler.json]
+  packages: [wrangler]
+  env: [CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID]

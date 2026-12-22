@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+# GitOps loop for one agent host. A systemd timer runs it every 5 minutes.
+#
+#   1. Fast-forward the host's read-only checkout of this repo.
+#   2. Rebuild the agent image when runtime/image/Dockerfile changes.
+#   3. Render every agent (runtime/render.py). A render error stops here and the
+#      running agents keep their last good config.
+#   4. For each agent, fetch its secrets and compare a hash of
+#      (rendered files + secrets + image). Redeploy only the agents whose hash changed.
+#   5. Stop agents that were removed from agents/. Their data stays on disk.
+#
+# The checkout under /opt/agents/repo is a mirror. Never edit it on the host:
+# change the repo, push, and let this loop deploy.
+#
+# Usage: agents-sync [--force <agent>]     (--force redeploys one agent now)
+set -euo pipefail
+
+# shellcheck disable=SC1090
+. "${AGENTS_HOST_ENV:-/etc/agents/host.env}"   # REPO_URL REPO_BRANCH SECRETS_BACKEND (+ AWS_REGION | GCP_PROJECT)
+
+ROOT=${AGENTS_ROOT:-/opt/agents}   # overridable for tests only
+REPO=$ROOT/repo
+DATA=$ROOT/data
+MOUNTS=$ROOT/mounts
+RENDERED=$ROOT/rendered
+IMAGE=hermes-agent-local
+HERMES_UID=10000
+LOG=${AGENTS_LOG:-/var/log/agents-sync.log}
+FORCE=""
+[[ "${1:-}" == "--force" ]] && FORCE="${2:?usage: agents-sync --force <agent>}"
+
+log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$LOG" >&2; }
+
+exec 9>/run/agents-sync.lock
+flock -n 9 || exit 0
+
+# Containers must never reach the cloud metadata server: on GCP its token can read
+# every agent's secrets. (AWS also sets IMDS hop limit 1.) agents-metadata-block.service
+# adds this rule at boot, before Docker starts the agents; every run re-checks it.
+if command -v iptables >/dev/null && iptables -t raw -L PREROUTING >/dev/null 2>&1; then
+  iptables -t raw -C PREROUTING -d 169.254.169.254/32 -j DROP 2>/dev/null \
+    || iptables -t raw -I PREROUTING -d 169.254.169.254/32 -j DROP
+fi
+
+# Deploy key for a private SSH repo, fetched once it exists in the secret store.
+if [[ -n "${DEPLOY_KEY_ID:-}" && ! -s /root/.ssh/agents_deploy_key ]]; then
+  install -d -m 0700 /root/.ssh
+  if key=$("$(dirname "$(readlink -f "$0")")/fetch-secret" "$DEPLOY_KEY_ID"); then
+    (umask 077; printf '%s\n' "$key" >/root/.ssh/agents_deploy_key)
+  else
+    log "deploy key $DEPLOY_KEY_ID is not in the secret store yet"; exit 1
+  fi
+fi
+if [[ -s /root/.ssh/agents_deploy_key ]]; then
+  export GIT_SSH_COMMAND="ssh -i /root/.ssh/agents_deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+fi
+
+# ── 1. Pull ─────────────────────────────────────────────────────────────────
+if [[ ! -d $REPO/.git ]]; then
+  git clone --quiet --branch "$REPO_BRANCH" "$REPO_URL" "$REPO"
+fi
+git -C "$REPO" fetch --quiet origin "$REPO_BRANCH"
+git -C "$REPO" reset --quiet --hard "origin/$REPO_BRANCH"
+REV=$(git -C "$REPO" rev-parse --short HEAD)
+
+# ── 2. Image ────────────────────────────────────────────────────────────────
+want_image=$(sha256sum "$REPO/runtime/image/Dockerfile" | cut -c1-16)
+have_image=$(docker image inspect -f '{{ index .Config.Labels "agents.dockerfile" }}' "$IMAGE" 2>/dev/null || true)
+if [[ "$want_image" != "$have_image" ]]; then
+  log "building $IMAGE ($want_image) at $REV"
+  docker build --quiet --label "agents.dockerfile=$want_image" -t "$IMAGE" "$REPO/runtime/image" >>"$LOG" 2>&1
+  docker image prune -f >/dev/null 2>&1 || true
+fi
+IMAGE_ID=$(docker image inspect -f '{{.Id}}' "$IMAGE")
+
+# ── 3. Render ───────────────────────────────────────────────────────────────
+NEW=$(mktemp -d "$ROOT/.render.XXXXXX")
+trap 'rm -rf "$NEW"' EXIT
+if ! python3 "$REPO/runtime/render.py" --repo "$REPO" --out "$NEW" >>"$LOG" 2>&1; then
+  log "render failed at $REV; agents keep their last good config (see $LOG)"
+  exit 1
+fi
+
+# ── 4. Apply ────────────────────────────────────────────────────────────────
+fetch_secrets() {  # fetch_secrets <secrets.tsv> <out.env>
+  local tsv=$1 out=$2 key id need val
+  : >"$out"; chmod 600 "$out"
+  while IFS=$'\t' read -r key id need; do
+    [[ -n "$key" ]] || continue
+    if val=$("$REPO/runtime/host/fetch-secret" "$id"); then
+      if [[ "$val" == *$'\n'* ]]; then log "secret $id has a newline; refusing it"; return 1; fi
+      printf '%s=%s\n' "$key" "$val" >>"$out"
+    elif [[ "$need" == optional ]]; then
+      log "optional secret $id has no value yet; skipped"
+    else
+      log "required secret $id could not be fetched"; return 1
+    fi
+  done <"$tsv"
+}
+
+deploy() {  # deploy <agent> <rendered dir> <hash>
+  local a=$1 src=$2 hash=$3 c="hermes-$1"
+  local d=$DATA/$a m=$MOUNTS/$a
+  local mem cpus
+  # Called as `deploy … || …`, so set -e is off in here: every step checks itself.
+  mem=$(jq -r .memory "$src/run.json") && cpus=$(jq -r .cpus "$src/run.json") || return 1
+  mkdir -p "$d/cron" "$d/skills/shared" "$d/scripts" "$d/plugins" "$m" || return 1
+
+  # Declared files: shared skills and plugins are replaced wholesale; scripts are
+  # overwritten by name so an agent's own scripts survive.
+  rsync -a --delete "$src/files/skills/shared/" "$d/skills/shared/" 2>/dev/null || rm -rf "$d/skills/shared"/*
+  if [[ -d $src/files/scripts ]]; then cp -a "$src/files/scripts/." "$d/scripts/" || return 1; fi
+  for p in "$src"/files/plugins/*/; do rsync -a --delete "$p" "$d/plugins/$(basename "$p")/" || return 1; done
+
+  install -m 0640 "$src/secrets.env" "$d/.env" &&
+    install -m 0644 "$src/config.yaml" "$m/config.yaml" &&
+    install -m 0644 "$src/SOUL.md" "$m/SOUL.md" &&
+    install -m 0600 "$src/env" "$m/env" || return 1
+
+  docker rm -f "$c" >/dev/null 2>&1 || true
+  # Tasks: jobs.json is Hermes' own run-state file, so it lives on the data dir.
+  # Re-seed it only when the declared tasks change, with the container stopped.
+  if ! cmp -s "$src/jobs.checksum" "$d/.jobs.checksum"; then
+    install -m 0660 "$src/jobs.json" "$d/cron/jobs.json" && cp "$src/jobs.checksum" "$d/.jobs.checksum" || return 1
+    log "$a: seeded $(jq '.jobs | length' "$src/jobs.json") tasks"
+  fi
+  chown -R "$HERMES_UID:$HERMES_UID" "$d" || return 1
+
+  docker network inspect "agent-$a" >/dev/null 2>&1 || docker network create "agent-$a" >/dev/null || return 1
+  docker run -d --name "$c" --restart unless-stopped \
+    --network "agent-$a" \
+    --label agents.managed=1 --label "agents.name=$a" --label "agents.hash=$hash" --label "agents.rev=$REV" \
+    --memory "$mem" --cpus "$cpus" --pids-limit 1024 \
+    --security-opt no-new-privileges \
+    --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
+    --cap-add SETUID --cap-add SETGID --cap-add KILL \
+    --log-opt max-size=10m --log-opt max-file=3 \
+    --env-file "$m/env" \
+    -v "$d:/opt/data" \
+    -v "$m/config.yaml:/opt/data/config.yaml:ro" \
+    -v "$m/SOUL.md:/opt/data/SOUL.md:ro" \
+    "$IMAGE" gateway run >/dev/null || return 1
+  log "$a: deployed at $REV (hash ${hash:0:12})"
+}
+
+declared=()
+failed=0
+shopt -s nullglob
+for src in "$NEW"/*/; do
+  src=${src%/}; a=$(basename "$src"); declared+=("$a")
+  if ! fetch_secrets "$src/secrets.tsv" "$src/secrets.env"; then
+    log "$a: secrets incomplete; left as it was"; failed=1; continue
+  fi
+  hash=$(cat "$src/checksum" <(sha256sum <"$src/secrets.env") <(echo "$IMAGE_ID") | sha256sum | cut -c1-32)
+  have=$(docker inspect -f '{{ index .Config.Labels "agents.hash" }}' "hermes-$a" 2>/dev/null || true)
+  running=$(docker inspect -f '{{.State.Running}}' "hermes-$a" 2>/dev/null || echo false)
+  if [[ "$hash" != "$have" || "$running" != true || "$FORCE" == "$a" ]]; then
+    deploy "$a" "$src" "$hash" || { log "$a: deploy failed"; failed=1; }
+  fi
+done
+
+# ── 5. Remove agents that are no longer declared ───────────────────────────
+for c in $(docker ps -a --filter label=agents.managed=1 --format '{{.Names}}'); do
+  a=${c#hermes-}
+  if [[ ! " ${declared[*]} " == *" $a "* ]]; then
+    docker rm -f "$c" >/dev/null && log "$a: removed (no longer declared); data kept in $DATA/$a"
+  fi
+done
+
+rm -rf "$RENDERED" && mv "$NEW" "$RENDERED" && trap - EXIT
+# Rendered env files hold no secrets, but secrets.env does; keep only what the host needs.
+find "$RENDERED" -name secrets.env -delete
+exit $failed

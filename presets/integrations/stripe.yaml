@@ -1,0 +1,14 @@
+title: Stripe
+description: Read payments, subscriptions and webhook failures, to explain billing errors.
+# How service-api calls it: the base URL ({FIELD} comes from the agent's env) and the credential.
+request:
+  base: https://api.stripe.com/v1
+  auth: {bearer: STRIPE_API_KEY}
+docs: https://docs.stripe.com/api
+secret: STRIPE_API_KEY
+secretHelp: Stripe → Developers → API keys → Create restricted key, with read access only.
+readOnly: true                            # the form offers no Read + write
+notes: Read only. Never create, refund or cancel anything.
+detect:
+  packages: [stripe, "@stripe/stripe-js"]
+  env: [STRIPE_SECRET_KEY, STRIPE_API_KEY]

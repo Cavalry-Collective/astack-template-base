@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Thin wrapper so prompts can say `ledger <cmd>` from any cwd.
+# Store: /opt/data/docs/issue-ledger.json (override with LEDGER_PATH for tests).
+set -euo pipefail
+exec python3 "$(dirname "$(readlink -f "$0")")/ledger.py" "$@"

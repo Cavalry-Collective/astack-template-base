@@ -1,0 +1,6 @@
+name: slack-replay-guard
+version: "1.0.0"
+description: "Drop Slack message_changed events that replay a message posted before this gateway started and not edited since, so a thread reply never makes the agent answer an old thread parent again (upstream NousResearch/hermes-agent#118349)."
+author: "astack-template-base"
+hooks:
+  - pre_gateway_dispatch

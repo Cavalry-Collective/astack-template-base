@@ -1,0 +1,31 @@
+# Secrets never go in git
+.env
+.env.*
+*.pem
+*_key
+*_key.pub
+secrets/
+auth.json
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+backend.hcl
+tfplan
+
+# Generated
+.rendered/
+.e2e/
+setup/choice.json
+__pycache__/
+*.pyc
+.DS_Store
+.terraform.lock.hcl
+
+# Per-machine state from Visual Stack tools (review rounds, bridge files).
+**/.vstack/local/
+
+# Recording the README GIF installs playwright at the repo root.
+node_modules/
+package-lock.json

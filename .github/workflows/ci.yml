@@ -1,0 +1,58 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  version:
+    # A change to what created repos run must add a release to CHANGELOG.md.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The change carries its version
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: node .github/scripts/check-version.mjs
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Renderer rules
+        run: |
+          python3 -m pip install --quiet pyyaml
+          python3 -m unittest discover -s tests -v
+          if [ -f project.yaml ]; then python3 runtime/render.py --check; fi
+      - name: Shell scripts
+        run: shellcheck -S warning runtime/host/agents-sync runtime/host/fetch-secret runtime/host/hx runtime/host/watchdog runtime/host/install.sh tests/host_e2e.sh skills/*/dev-workspace skills/*/repo-sync skills/*/sentry-api
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.15.6
+      - name: Terraform
+        run: |
+          for d in deploy/*/; do
+            terraform -chdir="$d" fmt -check
+            terraform -chdir="$d" init -backend=false -input=false
+            terraform -chdir="$d" validate
+          done
+  host-flow:
+    # Deploys, changes, breaks and removes an agent with real Docker. Pulls the Hermes image (~2 GB).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: tests/host_e2e.sh "$RUNNER_TEMP/e2e"

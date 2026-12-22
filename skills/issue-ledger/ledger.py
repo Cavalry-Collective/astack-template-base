@@ -1,0 +1,579 @@
+#!/usr/bin/env python3
+"""SRE issue ledger — a script-owned store with a small CLI.
+
+The ledger is the persistent record of known issues across cron runs (daily
+health survey, prod-watch, staging-watch, cost-watch). It used to be a free-form
+markdown table the agent read and rewrote in full every run. That file outgrew the
+terminal tool's 50 KB output cap, so dedup ran against a partial list, and every
+run spent ~20k tokens reading it. This CLI owns the file instead: the agent reads
+only matching rows and never rewrites the file.
+
+Store:   /opt/data/docs/issue-ledger.json   (override with LEDGER_PATH)
+Render:  /opt/data/docs/issue-ledger.md     (human view, regenerated on every write)
+Archive: /opt/data/docs/issue-ledger-archive.jsonl (resolved rows older than 30 days)
+
+Rules the CLI enforces so prompts do not have to:
+  * IDs are stable and unique across Open + Resolved. Invented IDs are kebab-case;
+    scanner finding IDs are stored verbatim (case, `.`, `/`, `@` kept).
+  * `add` on an existing Open id is refused (use `bump`). `add` on a Resolved id
+    reopens it with its original first_seen.
+  * `bump` never changes the summary. Summaries are capped at 200 chars.
+  * `expire` auto-resolves minor rows unseen for N days (default 14) and archives
+    resolved rows older than 30 days. Run it from a --no-agent cron, not from the agent.
+  * Every write takes an exclusive flock and writes atomically (temp + rename).
+
+Timestamps are in AGENT_TIMEZONE (default UTC), `YYYY-MM-DD HH:MM`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import sys
+import tempfile
+from datetime import datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+# Local time zone for every timestamp; the renderer sets AGENT_TIMEZONE from agent.yaml.
+SGT = ZoneInfo(os.environ.get("AGENT_TIMEZONE") or "UTC")
+LEDGER_PATH = Path(os.environ.get("LEDGER_PATH", "/opt/data/docs/issue-ledger.json"))
+RENDER_PATH = LEDGER_PATH.with_suffix(".md")
+ARCHIVE_PATH = LEDGER_PATH.with_name(LEDGER_PATH.stem + "-archive.jsonl")
+LOCK_PATH = LEDGER_PATH.with_suffix(".lock")
+
+ENVS = tuple((os.environ.get("LEDGER_ENVS") or "prod,staging,develop,cost,other").split(","))
+SEVS = ("severe", "minor")
+SUMMARY_MAX = 200
+NOTES_MAX = 5
+# Scanner IDs keep their source form: GHSA-/CVE- uppercase, `6.q16`, `@sentry/nextjs`.
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@/-]{2,199}$")
+TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}( \d{2}:\d{2})?$")
+
+
+def now_sgt() -> str:
+    return datetime.now(SGT).strftime("%Y-%m-%d %H:%M")
+
+
+def parse_ts(s: str) -> datetime | None:
+    s = (s or "").strip()
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, fmt).replace(tzinfo=SGT)
+        except ValueError:
+            continue
+    return None
+
+
+def age_days(ts: str) -> int | None:
+    d = parse_ts(ts)
+    if not d:
+        return None
+    return (datetime.now(SGT) - d).days
+
+
+# --------------------------------------------------------------------------- store
+
+
+def _empty() -> dict:
+    return {"version": 1, "open": [], "resolved": []}
+
+
+def load() -> dict:
+    if not LEDGER_PATH.exists():
+        return _empty()
+    with LEDGER_PATH.open("r", encoding="utf-8") as f:
+        data = json.load(f)
+    data.setdefault("open", [])
+    data.setdefault("resolved", [])
+    return data
+
+
+def save(data: dict) -> None:
+    LEDGER_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(LEDGER_PATH.parent), prefix=".ledger-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+            f.write("\n")
+        os.replace(tmp, LEDGER_PATH)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    render(data)
+
+
+class locked:
+    """Exclusive lock around a read-modify-write."""
+
+    def __enter__(self):
+        LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+        self._fh = LOCK_PATH.open("a+")
+        fcntl.flock(self._fh, fcntl.LOCK_EX)
+        return load()
+
+    def __exit__(self, *exc):
+        fcntl.flock(self._fh, fcntl.LOCK_UN)
+        self._fh.close()
+        return False
+
+
+def find_row(data: dict, rid: str):
+    for section in ("open", "resolved"):
+        for row in data[section]:
+            if row["id"] == rid:
+                return section, row
+    return None, None
+
+
+# --------------------------------------------------------------------------- render
+
+
+def _md_cell(s: str) -> str:
+    return (s or "").replace("|", "\\|").replace("\n", " ").strip()
+
+
+def render(data: dict) -> None:
+    open_rows = sorted(data["open"], key=lambda r: (r["sev"] != "severe", r.get("last_seen", "")), reverse=False)
+    lines = [
+        "# Issue Ledger",
+        "",
+        "Rendered from `issue-ledger.json` by the `ledger` CLI (`skills/shared/issue-ledger`). "
+        "Do not edit this file; every write goes through the CLI.",
+        "",
+        f"_Rendered {now_sgt()} · {len(data['open'])} open · {len(data['resolved'])} resolved (last 30 days)_",
+        "",
+        "## Open",
+        "",
+        "| ID | Sev | Env | Service | Summary | First seen | Last seen | Evidence |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for r in open_rows:
+        lines.append(
+            "| " + " | ".join(_md_cell(str(r.get(k, ""))) for k in ("id", "sev", "env", "service", "summary", "first_seen", "last_seen", "evidence")) + " |"
+        )
+    lines += [
+        "",
+        "## Resolved (last 30 days)",
+        "",
+        "| ID | Sev | Env | Service | Summary | First seen | Resolved | Note |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for r in sorted(data["resolved"], key=lambda r: r.get("resolved_at", ""), reverse=True):
+        note = (r.get("notes") or [""])[-1]
+        lines.append(
+            "| " + " | ".join(_md_cell(str(x)) for x in (r["id"], r["sev"], r.get("env", ""), r.get("service", ""), r.get("summary", ""), r.get("first_seen", ""), r.get("resolved_at", ""), note)) + " |"
+        )
+    RENDER_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+# --------------------------------------------------------------------------- output helpers
+
+
+def short(s: str, n: int) -> str:
+    s = (s or "").replace("\n", " ")
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def print_table(rows, cols, widths):
+    if not rows:
+        print("(no rows)")
+        return
+    print(" | ".join(c.ljust(w) for c, w in zip(cols, widths)))
+    for r in rows:
+        print(" | ".join(short(str(r.get(c, "")), w).ljust(w) for c, w in zip(cols, widths)))
+
+
+def row_view(r: dict) -> dict:
+    v = dict(r)
+    v["age_d"] = age_days(r.get("last_seen", ""))
+    v["open_d"] = age_days(r.get("first_seen", ""))
+    return v
+
+
+# --------------------------------------------------------------------------- commands
+
+
+def cmd_open(a):
+    data = load()
+    rows = data["open"]
+    if a.env:
+        rows = [r for r in rows if r.get("env") == a.env]
+    if a.service:
+        rows = [r for r in rows if a.service.lower() in (r.get("service") or "").lower()]
+    if a.sev:
+        rows = [r for r in rows if r.get("sev") == a.sev]
+    if a.grep:
+        g = a.grep.lower()
+        rows = [r for r in rows if g in json.dumps(r, ensure_ascii=False).lower()]
+    if a.prefix:
+        rows = [r for r in rows if r["id"].startswith(a.prefix)]
+    # severe first, then most recently seen first
+    rows = sorted(rows, key=lambda r: r.get("last_seen", ""), reverse=True)
+    rows = sorted(rows, key=lambda r: r["sev"] != "severe")
+    views = [row_view(r) for r in rows]
+    if a.json:
+        print(json.dumps(views, ensure_ascii=False, indent=1))
+        return
+    for v in views:
+        v["last"] = v.get("last_seen", "")
+        v["routed"] = f"{age_days(v['last_routed'])}d ago" if v.get("last_routed") else ""
+    cols = ["id", "sev", "env", "service", "summary", "last", "age_d"]
+    widths = [44, 6, 7, 22, a.width, 16, 5]
+    if any(v["routed"] for v in views):
+        cols.append("routed")
+        widths.append(9)
+    print_table(views, cols, widths)
+    print(f"-- {len(views)} open row(s)" + (f" matching filter" if (a.env or a.service or a.sev or a.grep or a.prefix) else "") + f"; {len(data['open'])} open total. Use `ledger get <id>` for full detail.")
+
+
+def cmd_get(a):
+    data = load()
+    section, row = find_row(data, a.id)
+    if not row:
+        print(f"NOT FOUND: {a.id}")
+        return 1
+    v = row_view(row)
+    v["status"] = section
+    print(json.dumps(v, ensure_ascii=False, indent=1))
+
+
+def cmd_find(a):
+    data = load()
+    g = a.text.lower()
+    hits = []
+    for section in ("open", "resolved"):
+        for r in data[section]:
+            hay = " ".join(str(r.get(k, "")) for k in ("id", "service", "summary", "evidence", "env")).lower()
+            # meta is searchable as key=value, so `ledger find pr=pending` lists rows awaiting a fix PR.
+            hay += " " + " ".join(f"{k}={v}" for k, v in (r.get("meta") or {}).items()).lower()
+            if g in hay:
+                hits.append((section, r))
+    if not hits:
+        print(f"no rows match '{a.text}' in open or resolved")
+        return
+    for section, r in hits[: a.limit]:
+        when = r.get("last_seen") if section == "open" else f"resolved {r.get('resolved_at','')}"
+        print(f"{section:8s} {r['id']:44s} [{r['sev']}/{r.get('env','')}] {short(r.get('summary',''), 90)}  ({when})")
+    if len(hits) > a.limit:
+        print(f"... {len(hits) - a.limit} more; narrow the search")
+
+
+def _validate_new(a, data):
+    if not ID_RE.match(a.id):
+        sys.exit(f"ERROR: id must be 3-200 chars of A-Za-z0-9 . _ @ / -, starting with a letter or digit: {a.id!r}")
+    if a.sev not in SEVS:
+        sys.exit(f"ERROR: --sev must be one of {SEVS}")
+    if a.env not in ENVS:
+        sys.exit(f"ERROR: --env must be one of {ENVS}")
+    summary = " ".join(a.summary.split())
+    if len(summary) > SUMMARY_MAX:
+        sys.exit(f"ERROR: summary is {len(summary)} chars; max {SUMMARY_MAX}. State the condition once, without counts that change every run.")
+    return summary
+
+
+def _parse_meta(items):
+    meta = {}
+    for kv in items or []:
+        if "=" not in kv:
+            sys.exit(f"ERROR: --meta expects key=value, got {kv!r}")
+        k, v = kv.split("=", 1)
+        meta[k.strip()] = v.strip()
+    return meta
+
+
+def _append_note(row, text):
+    if not text:
+        return
+    notes = row.setdefault("notes", [])
+    notes.append(f"{now_sgt()} {text}")
+    del notes[:-NOTES_MAX]
+
+
+def cmd_add(a):
+    with locked() as data:
+        summary = _validate_new(a, data)
+        section, existing = find_row(data, a.id)
+        ts = now_sgt()
+        if section == "open":
+            print(f"EXISTS (open): {a.id} — last seen {existing.get('last_seen')}. Use `ledger bump {a.id}` instead. Nothing changed.")
+            return 2
+        if section == "resolved":
+            data["resolved"].remove(existing)
+            existing.update({"sev": a.sev, "env": a.env, "service": a.service, "last_seen": ts})
+            if a.evidence:
+                existing["evidence"] = a.evidence
+            existing.pop("resolved_at", None)
+            existing["reopened_at"] = ts
+            existing.setdefault("meta", {}).update(_parse_meta(a.meta))
+            _append_note(existing, "reopened" + (f": {a.note}" if a.note else ""))
+            data["open"].append(existing)
+            save(data)
+            print(f"REOPENED: {a.id} (first seen {existing.get('first_seen')}, summary kept: {short(existing.get('summary',''), 80)})")
+            return
+        row = {
+            "id": a.id,
+            "sev": a.sev,
+            "env": a.env,
+            "service": a.service,
+            "summary": summary,
+            "first_seen": a.first_seen or ts,
+            "last_seen": ts,
+            "evidence": a.evidence or "",
+            "meta": _parse_meta(a.meta),
+            "notes": [],
+            "seen_count": 1,
+        }
+        _append_note(row, a.note)
+        data["open"].append(row)
+        save(data)
+        print(f"ADDED: {a.id} [{a.sev}/{a.env}] {summary}")
+
+
+def cmd_bump(a):
+    with locked() as data:
+        section, row = find_row(data, a.id)
+        if section != "open":
+            if section == "resolved":
+                print(f"RESOLVED: {a.id} was resolved {row.get('resolved_at')}. To reopen, use `ledger add` with the same id. Nothing changed.")
+            else:
+                print(f"NOT FOUND: {a.id}. Use `ledger find <text>` to look for an existing id, or `ledger add`. Nothing changed.")
+            return 2
+        row["last_seen"] = now_sgt()
+        row["seen_count"] = int(row.get("seen_count", 1)) + 1
+        if a.sev:
+            if a.sev not in SEVS:
+                sys.exit(f"ERROR: --sev must be one of {SEVS}")
+            if a.sev != row["sev"]:
+                _append_note(row, f"severity {row['sev']} -> {a.sev}")
+                row["sev"] = a.sev
+        if a.evidence:
+            row["evidence"] = a.evidence
+        if a.meta:
+            row.setdefault("meta", {}).update(_parse_meta(a.meta))
+        _append_note(row, a.note)
+        save(data)
+        print(f"BUMPED: {a.id} last seen {row['last_seen']} (seen {row['seen_count']}x since {row.get('first_seen')})")
+
+
+def cmd_route(a):
+    """Record that this issue was handed to PA for owner routing (staging-watch)."""
+    with locked() as data:
+        section, row = find_row(data, a.id)
+        if section != "open":
+            print(f"NOT OPEN: {a.id}. Nothing changed.")
+            return 2
+        ts = now_sgt()
+        row.setdefault("first_routed", ts)
+        row["last_routed"] = ts
+        row["route_count"] = int(row.get("route_count", 0)) + 1
+        _append_note(row, "routed to PA" + (f": {a.note}" if a.note else ""))
+        save(data)
+        print(f"ROUTED: {a.id} handed to PA at {ts} (route #{row['route_count']}, first {row['first_routed']})")
+
+
+def _resolve(data, row, note):
+    data["open"].remove(row)
+    row["resolved_at"] = now_sgt()
+    _append_note(row, note or "resolved")
+    data["resolved"].append(row)
+
+
+def cmd_resolve(a):
+    with locked() as data:
+        section, row = find_row(data, a.id)
+        if section != "open":
+            print(f"NOT OPEN: {a.id}" + (f" (already resolved {row.get('resolved_at')})" if section else "") + ". Nothing changed.")
+            return 2
+        _resolve(data, row, a.note)
+        save(data)
+        print(f"RESOLVED: {a.id} at {row['resolved_at']} (open {age_days(row.get('first_seen','')) or 0} days)")
+
+
+def cmd_expire(a):
+    """Deterministic housekeeping. Run from a --no-agent cron."""
+    with locked() as data:
+        cutoff = datetime.now(SGT) - timedelta(days=a.days)
+        expired = []
+        for row in list(data["open"]):
+            if row.get("sev") == "severe" and not a.include_severe:
+                continue
+            last = parse_ts(row.get("last_seen", ""))
+            if last and last < cutoff:
+                expired.append(row)
+        archived = []
+        acutoff = datetime.now(SGT) - timedelta(days=a.archive_days)
+        for row in list(data["resolved"]):
+            rt = parse_ts(row.get("resolved_at", ""))
+            if rt and rt < acutoff:
+                archived.append(row)
+        if a.dry_run:
+            for r in expired:
+                print(f"would expire  {r['id']} (last seen {r.get('last_seen')})")
+            for r in archived:
+                print(f"would archive {r['id']} (resolved {r.get('resolved_at')})")
+            print(f"-- dry run: {len(expired)} to expire, {len(archived)} to archive")
+            return
+        for r in expired:
+            _resolve(data, r, f"auto-expired: not seen for {a.days} days")
+        if archived:
+            with ARCHIVE_PATH.open("a", encoding="utf-8") as f:
+                for r in archived:
+                    data["resolved"].remove(r)
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        save(data)
+        if (expired or archived) and not a.quiet:
+            print(f"expired {len(expired)} unseen>{a.days}d row(s); archived {len(archived)} resolved>{a.archive_days}d row(s); {len(data['open'])} open remain")
+
+
+def cmd_stats(a):
+    data = load()
+    o = data["open"]
+    by_env = {}
+    for r in o:
+        by_env[r.get("env", "?")] = by_env.get(r.get("env", "?"), 0) + 1
+    severe = sum(1 for r in o if r["sev"] == "severe")
+    minor = len(o) - severe
+    week = datetime.now(SGT) - timedelta(days=7)
+    resolved_week = sum(1 for r in data["resolved"] if (parse_ts(r.get("resolved_at", "")) or datetime.min.replace(tzinfo=SGT)) >= week)
+    if a.json:
+        print(json.dumps({"open": len(o), "severe": severe, "minor": minor, "by_env": by_env, "resolved_7d": resolved_week}))
+        return
+    print(f"open={len(o)} severe={severe} minor={minor} by_env={by_env} resolved_last_7d={resolved_week}")
+
+
+def cmd_trailer(a):
+    data = load()
+    n = sum(1 for r in data["open"] if r["sev"] != "severe")
+    if n:
+        print(f"📒 {n} ongoing non-severe issues tracked in the ledger · recap Friday 09:00 SGT")
+
+
+def cmd_recap(a):
+    data = load()
+    today = datetime.now(SGT)
+    week = today - timedelta(days=7)
+    severe = [r for r in data["open"] if r["sev"] == "severe"]
+    ongoing = [r for r in data["open"] if r["sev"] != "severe"]
+    resolved = [r for r in data["resolved"] if (parse_ts(r.get("resolved_at", "")) or datetime.min.replace(tzinfo=SGT)) >= week]
+    out = [f"📋 Weekly issue recap — week ending Fri {today.strftime('%Y-%m-%d')} (SGT)", ""]
+    if severe:
+        out.append("── Severe (production impact) ──")
+        for r in severe:
+            out.append(f"• 🚩 [{r.get('service','')}] {r.get('summary','')} — since {r.get('first_seen','')[:10]} ({age_days(r.get('first_seen','')) or 0} days)" + (f" · {r['evidence']}" if r.get("evidence") else ""))
+        out.append("")
+    if ongoing:
+        out.append(f"── Ongoing (non-severe, {len(ongoing)}) ──")
+        by_env = {}
+        for r in ongoing:
+            by_env.setdefault(r.get("env", "other"), []).append(r)
+        for env in ENVS:
+            rows = by_env.get(env)
+            if not rows:
+                continue
+            rows = sorted(rows, key=lambda r: r.get("first_seen", ""))
+            out.append(f"{env}: " + "; ".join(f"[{r.get('service','')}] {short(r.get('summary',''), a.width)} ({age_days(r.get('first_seen','')) or 0}d)" for r in rows[: a.per_env]) + (f"; +{len(rows) - a.per_env} more" if len(rows) > a.per_env else ""))
+        out.append("")
+    if resolved:
+        out.append("── Resolved this week ──")
+        for r in sorted(resolved, key=lambda r: r.get("resolved_at", ""), reverse=True):
+            opened = parse_ts(r.get("first_seen", ""))
+            closed = parse_ts(r.get("resolved_at", ""))
+            days = (closed - opened).days if opened and closed else "?"
+            out.append(f"• ✅ [{r.get('service','')}] {short(r.get('summary',''), a.width)} (open {days} days)")
+        out.append("")
+    out.append(f"Totals: {len(severe)} severe · {len(ongoing)} ongoing · {len(resolved)} resolved this week")
+    print("\n".join(out))
+
+
+def cmd_render(a):
+    render(load())
+    print(f"rendered {RENDER_PATH}")
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="ledger", description=__doc__.split("\n\n")[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("open", help="list open rows (compact). Filters: --env --service --sev --grep --prefix")
+    s.add_argument("--env", choices=ENVS)
+    s.add_argument("--service")
+    s.add_argument("--sev", choices=SEVS)
+    s.add_argument("--grep")
+    s.add_argument("--prefix", help="id prefix, e.g. waf-preview-")
+    s.add_argument("--width", type=int, default=70, help="summary column width")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_open)
+
+    s = sub.add_parser("get", help="full row as JSON (open or resolved)")
+    s.add_argument("id")
+    s.set_defaults(fn=cmd_get)
+
+    s = sub.add_parser("find", help="search id/service/summary/evidence across open and resolved")
+    s.add_argument("text")
+    s.add_argument("--limit", type=int, default=15)
+    s.set_defaults(fn=cmd_find)
+
+    s = sub.add_parser("add", help="add a new row (refuses duplicate open id; reopens a resolved id)")
+    s.add_argument("--id", required=True)
+    s.add_argument("--sev", required=True, choices=SEVS)
+    s.add_argument("--env", required=True, choices=ENVS)
+    s.add_argument("--service", required=True)
+    s.add_argument("--summary", required=True, help=f"<= {SUMMARY_MAX} chars; the condition, not this run's numbers")
+    s.add_argument("--evidence", default="", help="one URL or a short pointer")
+    s.add_argument("--first-seen", dest="first_seen", help="SGT 'YYYY-MM-DD HH:MM' if earlier than now")
+    s.add_argument("--meta", action="append", help="key=value, repeatable (e.g. anomaly_id=..., over_by=123.45)")
+    s.add_argument("--note")
+    s.set_defaults(fn=cmd_add)
+
+    s = sub.add_parser("bump", help="mark an open row as seen now; summary is never changed")
+    s.add_argument("id")
+    s.add_argument("--sev", choices=SEVS, help="escalate/de-escalate")
+    s.add_argument("--evidence")
+    s.add_argument("--meta", action="append")
+    s.add_argument("--note", help="short delta worth keeping (last 5 kept)")
+    s.set_defaults(fn=cmd_bump)
+
+    s = sub.add_parser("route", help="record that the issue was routed to an owner")
+    s.add_argument("id")
+    s.add_argument("--note")
+    s.set_defaults(fn=cmd_route)
+
+    s = sub.add_parser("resolve", help="move an open row to resolved")
+    s.add_argument("id")
+    s.add_argument("--note")
+    s.set_defaults(fn=cmd_resolve)
+
+    s = sub.add_parser("expire", help="housekeeping: auto-resolve minor rows unseen N days; archive old resolved rows")
+    s.add_argument("--days", type=int, default=14)
+    s.add_argument("--archive-days", dest="archive_days", type=int, default=30)
+    s.add_argument("--include-severe", dest="include_severe", action="store_true")
+    s.add_argument("--dry-run", dest="dry_run", action="store_true")
+    s.add_argument("--quiet", action="store_true", help="print nothing on success (for --no-agent crons)")
+    s.set_defaults(fn=cmd_expire)
+
+    s = sub.add_parser("stats", help="counts")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_stats)
+
+    s = sub.add_parser("trailer", help="the one-line 'N ongoing non-severe' trailer for the daily survey (empty if 0)")
+    s.set_defaults(fn=cmd_trailer)
+
+    s = sub.add_parser("recap", help="the Friday weekly recap block, ready to post")
+    s.add_argument("--per-env", dest="per_env", type=int, default=12)
+    s.add_argument("--width", type=int, default=80)
+    s.set_defaults(fn=cmd_recap)
+
+    s = sub.add_parser("render", help="regenerate issue-ledger.md from the JSON")
+    s.set_defaults(fn=cmd_render)
+
+    a = p.parse_args(argv)
+    rc = a.fn(a)
+    return int(rc or 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,74 @@
+name: Bug report
+description: Something in the setup, the renderer, the host or an agent does not work as described.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not report a security problem here. Follow
+        [SECURITY.md](https://github.com/Cavalry-Collective/astack-template-base/blob/main/SECURITY.md)
+        instead. Remove tokens, chat ids and hostnames from anything you paste.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what you got instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: >
+        Start from the command you ran or the agent.yaml you pushed. A bug we
+        can reproduce is a bug we can fix.
+      placeholder: |
+        1. Run `/astack:start` and add a Developer agent with Slack.
+        2. Push to the deploy branch.
+        3. `sudo tail /var/log/agents-sync.log` shows ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - apply.py (setup answers to files)
+        - Roles, tasks or agent instructions
+        - Renderer (render.py)
+        - Host sync, image or watchdog
+        - Terraform (AWS)
+        - Terraform (GCP)
+        - Plugins
+        - Something else
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Template version
+      description: The release your repo was created from, or the commit.
+      placeholder: 0.1.0
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Hermes image and where it runs
+      placeholder: nousresearch/hermes-agent v0.22.5, aws-docker, t4g.small Spot
+    validations:
+      required: true
+
+  - type: textarea
+    id: output
+    attributes:
+      label: Logs or errors
+      description: >
+        Output from render.py, agents-sync.log or the agent log. This is pasted
+        as code, so no backticks are needed.
+      render: text
