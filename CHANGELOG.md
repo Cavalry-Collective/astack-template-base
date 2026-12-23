@@ -4,6 +4,14 @@ Changes in each release of the agent template, listed newest first. Versions fol
 
 See the release checklist in [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
+## 0.1.1 — 2026-12-23
+
+**Changed**
+
+- Update the Google Cloud Terraform provider requirement to `~> 8.12`. For an
+  existing GCP deployment, run `terraform init -upgrade` and review the plan
+  before applying.
+
 ## 0.1.0 — 2026-12-23
 
 The first public release.
